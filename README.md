@@ -135,6 +135,37 @@ var loaded Config
 setay.UnmarshalFile("config.setay", &loaded)
 ```
 
+`MarshalFile` writes a temporary file in the same directory and renames it into
+place, so a failure partway leaves the old content. An existing file keeps its
+permissions; `MarshalFilePerm(filename, v, 0600)` chooses those of a new one.
+
+### How Go types map
+
+- **Numbers must fit.** A number the target type cannot hold is an error. Into
+  `any`, an integer becomes an `int64`, or a `uint64` when it is too large for that.
+- **Infinities and NaN** have no notation in setay, so `Marshal` returns an error.
+- **Map keys** may be strings, integers, floats, bools, `time.Time`, or wantai
+  timestamps. A dict key is always text, so `map[int]string{1: "x"}` is written
+  as `'1' = 'x';`.
+- **Arrays** are lists. A list longer than the array is an error; a shorter one
+  leaves the rest at the zero value.
+- **Text** must be valid UTF-8, for both `Marshal` and `Unmarshal`.
+- **Pointers** are followed to what they point at. `null` is a nil pointer,
+  slice, or map; `[]`, `{}`, and `{=;}` are empty ones. A document itself cannot be
+  `null`, so `Marshal` of a nil pointer is an error.
+- **Complex numbers, channels, and functions** cannot be marshaled; `setay:"-"` skips a field.
+- **Timestamps** keep fractions of a second, down to nanoseconds.
+- **Sets** cannot have pointers, structs (other than `time.Time`), or arrays as
+  keys. Into `any`, a set becomes a `map[any]struct{}`.
+- **`[]byte`** is a list of numbers, like any other slice (`encoding/json` uses Base64).
+- **An embedded struct** is a nested dict keyed by its type name; its fields are
+  not promoted (`encoding/json` flattens them).
+- **Limits.** A string holds at most 999,999 characters (an escape counts as one),
+  and a list, dict, or set at most 1,000,000 items. Beyond that, `Marshal` and
+  `Unmarshal` return an error wrapping `ErrRepeatLimitExceeded`.
+  Nesting too deep (from about 300 levels, depending on what nests in what) is an
+  error wrapping `ErrDepthLimitExceeded`.
+
 ## Sets
 
 Sets are represented in Go as `map[K]struct{}`. In setay, each element is written as `key =;` — the `=;` suffix is **atomic** (no space between `=` and `;`).
@@ -511,6 +542,23 @@ setay.MarshalFile("config.setay", cfg)
 var loaded Config
 setay.UnmarshalFile("config.setay", &loaded)
 ```
+
+`MarshalFile` は、同じフォルダーの一時ファイルに書いてから置き換えます。途中で失敗しても元の内容が残ります。既存のファイルの権限は変わりません。新しいファイルの権限は `MarshalFilePerm(filename, v, 0600)` で指定できます。
+
+### Go の型との対応
+
+- **数値は型に収まる必要があります。** 対象の型に入らない数値はエラーです。`any` には `int64` で入り、`int64` に入らない大きな整数は `uint64` になります。
+- **無限大と NaN** は setay に記法がないので、`Marshal` がエラーを返します。
+- **map のキー** には、文字列、整数、浮動小数点数、真偽値、`time.Time`、wantai のタイムスタンプが使えます。dict のキーは常に文字列なので、`map[int]string{1: "x"}` は `'1' = 'x';` と書かれます。
+- **配列** はリストになります。配列より長いリストはエラーで、短いリストでは残りがゼロ値になります。
+- **テキスト** は、`Marshal` でも `Unmarshal` でも、正しい UTF-8 である必要があります。
+- **ポインター** は指す先の値として扱われます。`null` は nil のポインター、スライス、map で、`[]`、`{}`、`{=;}` は空のものです。文書そのものは `null` にできないので、nil のポインターの `Marshal` はエラーです。
+- **複素数、チャネル、関数** は書けません。`setay:"-"` でフィールドを除外できます。
+- **タイムスタンプ** は、ナノ秒までの秒未満を保ちます。
+- **セット** のキーに、ポインター、構造体、配列は使えません（`time.Time` は使えます）。`any` には `map[any]struct{}` で入ります。
+- **`[]byte`** は、ほかのスライスと同じく数値のリストになります（`encoding/json` は Base64）。
+- **埋め込みの構造体** は、型名をキーにした 1 段深い dict になり、平らにはなりません（`encoding/json` は平らにします）。
+- **上限。** 文字列は 999,999 文字まで（エスケープは 1 文字と数えます）、list、dict、set は 1,000,000 個までです。超えると `Marshal` と `Unmarshal` は `ErrRepeatLimitExceeded` を包んだエラーを返します。入れ子が深すぎる場合（組み合わせによりますが、およそ 300 段から）は `ErrDepthLimitExceeded` を包んだエラーです。
 
 ## セット
 

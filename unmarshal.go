@@ -2,6 +2,8 @@ package setay
 
 import (
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"reflect"
 	"strconv"
@@ -26,6 +28,9 @@ func Unmarshal(data []byte, v interface{}, opts ...UnmarshalOption) error {
 	}
 
 	source := string(data)
+	if err := checkUTF8(source); err != nil {
+		return fmt.Errorf("setay: %w", err)
+	}
 	doc, err := Parse(source)
 	if err != nil {
 		return fmt.Errorf("setay: %w", improveParseError(source, err))
@@ -257,6 +262,11 @@ func (u *unmarshaler) setStructField(entry *DefSetayDictEntry, target reflect.Va
 func (u *unmarshaler) setMapEntry(entry *DefSetayDictEntry, target reflect.Value, valType reflect.Type) error {
 	keyText := u.extractKeyText(entry.Key)
 
+	key := reflect.New(target.Type().Key()).Elem()
+	if err := u.setMapKey(key, keyText); err != nil {
+		return err
+	}
+
 	val := reflect.New(valType).Elem()
 	if entryIsFlag(entry) {
 		// A flag entry denotes true; into map[K]bool or map[K]any this sets true,
@@ -272,8 +282,46 @@ func (u *unmarshaler) setMapEntry(entry *DefSetayDictEntry, target reflect.Value
 			return err
 		}
 	}
-	target.SetMapIndex(reflect.ValueOf(keyText), val)
+	target.SetMapIndex(key, val)
 	return nil
+}
+
+// setMapKey converts a dict key's text to the map's key type. A dict key is
+// always text, so this is the reverse of what Marshal does in mapKeyText.
+func (u *unmarshaler) setMapKey(key reflect.Value, text string) error {
+	t := key.Type()
+	if t == reflect.TypeOf(time.Time{}) || t.Implements(toTimerType) {
+		if err := u.setTime(text, key); err != nil {
+			return fmt.Errorf("setay: dict key %q: %w", text, err)
+		}
+		return nil
+	}
+
+	switch key.Kind() {
+	case reflect.String:
+		key.SetString(text)
+		return nil
+	case reflect.Interface:
+		if t.NumMethod() == 0 {
+			key.Set(reflect.ValueOf(text))
+			return nil
+		}
+	case reflect.Bool:
+		switch text {
+		case "true", "false":
+			key.SetBool(text == "true")
+			return nil
+		}
+		return fmt.Errorf("setay: dict key %q is not a bool", text)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		if err := u.setNumber(key, text); err != nil {
+			return fmt.Errorf("setay: dict key %q: %w", text, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("setay: cannot use %s as a map key type for a dict", t)
 }
 
 // extractKeyText gets the key as a plain string.
@@ -296,6 +344,11 @@ func (u *unmarshaler) extractKeyText(key *DefSetayDictKey) string {
 
 // unmarshalValue converts a SetayValue node into a Go reflect.Value.
 func (u *unmarshaler) unmarshalValue(val *DefSetayValue, target reflect.Value) error {
+	// null makes a pointer nil rather than something for it to point at.
+	if _, ok := val.AnonymousField1.(*DefSetayNull); ok {
+		return u.setNull(target)
+	}
+
 	// Unwrap pointer: allocate if nil
 	for target.Kind() == reflect.Ptr {
 		if target.IsNil() {
@@ -381,27 +434,45 @@ func (u *unmarshaler) setNumber(target reflect.Value, text string) error {
 
 	switch target.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n, err := parseInteger(text)
+		n, err := parseInt(text)
 		if err != nil {
 			return fmt.Errorf("setay: %w", err)
+		}
+		if target.OverflowInt(n) {
+			return numberOutOfRange(text, target.Type())
 		}
 		target.SetInt(n)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		n, err := parseInteger(text)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		n, err := parseUint(text)
 		if err != nil {
 			return fmt.Errorf("setay: %w", err)
 		}
-		target.SetUint(uint64(n))
+		if target.OverflowUint(n) {
+			return numberOutOfRange(text, target.Type())
+		}
+		target.SetUint(n)
 	case reflect.Float32, reflect.Float64:
 		f, err := parseFloat(text)
 		if err != nil {
 			return fmt.Errorf("setay: %w", err)
 		}
+		if target.OverflowFloat(f) {
+			return numberOutOfRange(text, target.Type())
+		}
 		target.SetFloat(f)
 	case reflect.Interface:
-		// Pick int64 or float64 based on the literal's grammar class.
+		// Pick int64 or float64 based on the literal's grammar class. An integer
+		// too large for int64 becomes a uint64 when it fits there.
 		if isIntegerText(text) {
-			n, err := parseInteger(text)
+			neg, mag, err := parseInteger(text)
+			if err != nil {
+				return fmt.Errorf("setay: %w", err)
+			}
+			if !neg && mag > math.MaxInt64 {
+				target.Set(reflect.ValueOf(mag))
+				return nil
+			}
+			n, err := parseInt(text)
 			if err != nil {
 				return fmt.Errorf("setay: %w", err)
 			}
@@ -422,7 +493,7 @@ func (u *unmarshaler) setNumber(target reflect.Value, text string) error {
 func (u *unmarshaler) unmarshalList(list *DefSetayList, target reflect.Value) error {
 	if target.Kind() == reflect.Interface {
 		// Decode into []interface{}
-		var result []interface{}
+		result := []interface{}{} // an empty list is not null
 		if len(list.Elements) > 0 {
 			elements := list.Elements[0]
 			values := collectValues(elements)
@@ -440,6 +511,9 @@ func (u *unmarshaler) unmarshalList(list *DefSetayList, target reflect.Value) er
 		return nil
 	}
 
+	if target.Kind() == reflect.Array {
+		return u.unmarshalListToArray(list, target)
+	}
 	if target.Kind() != reflect.Slice {
 		return fmt.Errorf("setay: cannot unmarshal list into %s", target.Type())
 	}
@@ -464,13 +538,40 @@ func (u *unmarshaler) unmarshalList(list *DefSetayList, target reflect.Value) er
 	return nil
 }
 
+// unmarshalListToArray fills an array from a list. A shorter list leaves the rest
+// at the zero value; a longer one is an error, as its end would be lost.
+func (u *unmarshaler) unmarshalListToArray(list *DefSetayList, target reflect.Value) error {
+	var values []*DefSetayValue
+	if len(list.Elements) > 0 {
+		values = collectValues(list.Elements[0])
+	}
+	if len(values) > target.Len() {
+		return fmt.Errorf("setay: a list of %d items does not fit in %s", len(values), target.Type())
+	}
+	array := reflect.New(target.Type()).Elem()
+	for i, val := range values {
+		u.pushPath(strconv.Itoa(i))
+		err := u.unmarshalValue(val, array.Index(i))
+		u.popPath()
+		if err != nil {
+			return err
+		}
+	}
+	target.Set(array)
+	return nil
+}
+
 func (u *unmarshaler) setUtcTs(utcts *DefSetayUtcTs, target reflect.Value) error {
 	// Extract the string value inside UtcTs(...)
 	s, err := u.decodeString(utcts.Value)
 	if err != nil {
 		return fmt.Errorf("setay: UtcTs variable resolution: %w", err)
 	}
+	return u.setTime(s, target)
+}
 
+// setTime parses the text of a timestamp and stores it in target.
+func (u *unmarshaler) setTime(s string, target reflect.Value) error {
 	// Try parsing various time formats
 	formats := []string{
 		"2006-01-02 15:04:05",
@@ -517,7 +618,6 @@ func (u *unmarshaler) setUtcTs(utcts *DefSetayUtcTs, target reflect.Value) error
 	// Check for wantai timestamp types (types implementing ToTime() time.Time).
 	// Wantai types are named types backed by integer primitives (int64, int32, uint32).
 	// We convert time.Time to the appropriate integer representation based on the type name.
-	toTimerType := reflect.TypeOf((*toTimer)(nil)).Elem()
 	if reflect.PointerTo(target.Type()).Implements(toTimerType) || target.Type().Implements(toTimerType) {
 		return u.setWantaiTs(t, target)
 	}
@@ -535,6 +635,9 @@ func (u *unmarshaler) setWantaiTs(t time.Time, target reflect.Value) error {
 	switch typeName {
 	case "UtcNanoTs":
 		intVal = tUTC.UnixNano()
+		if !time.Unix(0, intVal).Equal(tUTC) {
+			return timeOutOfRange(tUTC, target.Type())
+		}
 	case "UtcMicroTs":
 		intVal = tUTC.UnixMicro()
 	case "UtcMilliTs":
@@ -554,13 +657,24 @@ func (u *unmarshaler) setWantaiTs(t time.Time, target reflect.Value) error {
 
 	switch target.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if target.OverflowInt(intVal) {
+			return timeOutOfRange(tUTC, target.Type())
+		}
 		target.SetInt(intVal)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if intVal < 0 || target.OverflowUint(uint64(intVal)) {
+			return timeOutOfRange(tUTC, target.Type())
+		}
 		target.SetUint(uint64(intVal))
 	default:
 		return fmt.Errorf("setay: cannot set UtcTs into wantai type %s (kind %s)", target.Type(), target.Kind())
 	}
 	return nil
+}
+
+// timeOutOfRange reports a timestamp that target type t cannot hold.
+func timeOutOfRange(ts time.Time, t reflect.Type) error {
+	return fmt.Errorf("setay: UtcTs %s does not fit in %s: %w", ts.Format(time.RFC3339Nano), t, strconv.ErrRange)
 }
 
 // decodeString extracts the unescaped string content from a SetayString node.
@@ -745,6 +859,14 @@ func (u *unmarshaler) unmarshalSet(set *DefSetaySet, target reflect.Value) error
 		target = target.Elem()
 	}
 
+	if target.Kind() == reflect.Interface && target.NumMethod() == 0 {
+		m := reflect.ValueOf(make(map[interface{}]struct{}))
+		if err := u.unmarshalSet(set, m); err != nil {
+			return err
+		}
+		target.Set(m)
+		return nil
+	}
 	if target.Kind() != reflect.Map {
 		return fmt.Errorf("setay: cannot unmarshal set into %s", target.Type())
 	}
@@ -941,7 +1063,7 @@ func (u *unmarshaler) setFromString(target reflect.Value, s string) error {
 		}
 		return nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
 		reflect.Float32, reflect.Float64:
 		return u.setNumber(target, s)
 	default:
@@ -967,40 +1089,97 @@ func isIntegerText(s string) bool {
 	return !strings.ContainsAny(s, ".eE")
 }
 
-// parseInteger parses an integer string, handling prefixes.
-func parseInteger(s string) (int64, error) {
-	neg := false
-	if strings.HasPrefix(s, "-") {
-		neg = true
-		s = s[1:]
-	}
-
-	var n int64
-	var err error
-
+// splitInteger takes an integer literal apart into its sign, digits, and base.
+func splitInteger(s string) (neg bool, digits string, base int) {
+	digits, base = s, 10
 	switch {
-	case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
-		n, err = strconv.ParseInt(s[2:], 16, 64)
-	case strings.HasPrefix(s, "0b") || strings.HasPrefix(s, "0B"):
-		n, err = strconv.ParseInt(s[2:], 2, 64)
-	case strings.HasPrefix(s, "0o") || strings.HasPrefix(s, "0O"):
-		n, err = strconv.ParseInt(s[2:], 8, 64)
-	case strings.HasPrefix(s, "0d") || strings.HasPrefix(s, "0D"):
-		n, err = strconv.ParseInt(s[2:], 10, 64)
-	default:
-		n, err = strconv.ParseInt(s, 10, 64)
+	case strings.HasPrefix(digits, "-"):
+		neg = true
+		digits = digits[1:]
+	case strings.HasPrefix(digits, "+"):
+		// Not in the grammar, but a variable's value may carry it.
+		digits = digits[1:]
 	}
+	if len(digits) >= 2 && digits[0] == '0' {
+		switch digits[1] {
+		case 'x', 'X':
+			base, digits = 16, digits[2:]
+		case 'b', 'B':
+			base, digits = 2, digits[2:]
+		case 'o', 'O':
+			base, digits = 8, digits[2:]
+		case 'd', 'D':
+			digits = digits[2:]
+		}
+	}
+	return neg, digits, base
+}
 
+// parseInteger parses an integer string, handling prefixes, into a sign and a
+// magnitude. Keeping the two apart lets it hold the whole range of both int64
+// (whose minimum has no positive counterpart) and uint64.
+func parseInteger(s string) (neg bool, mag uint64, err error) {
+	neg, digits, base := splitInteger(s)
+	mag, err = strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return false, 0, err
+	}
+	return neg, mag, nil
+}
+
+// parseInt parses an integer string that must fit in an int64.
+func parseInt(s string) (int64, error) {
+	neg, mag, err := parseInteger(s)
 	if err != nil {
 		return 0, err
 	}
 	if neg {
-		n = -n
+		if mag > 1<<63 {
+			return 0, &strconv.NumError{Func: "ParseInt", Num: s, Err: strconv.ErrRange}
+		}
+		return -int64(mag), nil
 	}
-	return n, nil
+	if mag > math.MaxInt64 {
+		return 0, &strconv.NumError{Func: "ParseInt", Num: s, Err: strconv.ErrRange}
+	}
+	return int64(mag), nil
 }
 
-// parseFloat parses a float string.
+// parseUint parses an integer string that must fit in a uint64. Only a zero may
+// carry a minus sign.
+func parseUint(s string) (uint64, error) {
+	neg, mag, err := parseInteger(s)
+	if err != nil {
+		return 0, err
+	}
+	if neg && mag != 0 {
+		return 0, &strconv.NumError{Func: "ParseUint", Num: s, Err: strconv.ErrRange}
+	}
+	return mag, nil
+}
+
+// numberOutOfRange reports a number that target type t cannot hold.
+func numberOutOfRange(text string, t reflect.Type) error {
+	return fmt.Errorf("setay: number %s does not fit in %s: %w", text, t, strconv.ErrRange)
+}
+
+// parseFloat parses a float string. A prefixed integer (0x, 0b, 0o, 0d) counts as
+// the number it denotes, just as a plain integer does.
 func parseFloat(s string) (float64, error) {
+	neg, digits, base := splitInteger(s)
+	unsigned := strings.TrimLeft(s, "+-")
+	prefixed := len(digits) != len(unsigned)
+	if prefixed && !strings.HasPrefix(digits, "-") && !strings.HasPrefix(digits, "+") {
+		if n, ok := new(big.Int).SetString(digits, base); ok {
+			f, _ := new(big.Float).SetInt(n).Float64()
+			if math.IsInf(f, 0) {
+				return 0, &strconv.NumError{Func: "ParseFloat", Num: s, Err: strconv.ErrRange}
+			}
+			if neg {
+				f = -f
+			}
+			return f, nil
+		}
+	}
 	return strconv.ParseFloat(s, 64)
 }

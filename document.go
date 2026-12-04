@@ -38,6 +38,9 @@ type edit struct {
 
 // ParseDocument parses src into a Document, retaining the original text.
 func ParseDocument(src string) (*Document, error) {
+	if err := checkUTF8(src); err != nil {
+		return nil, err
+	}
 	root, err := Parse(src)
 	if err != nil {
 		return nil, improveParseError(src, err)
@@ -138,6 +141,9 @@ func (cs *ChangeSet) checkNode(n *Node) error {
 // addEdit records a replacement of the given rune span, rejecting a span that
 // overlaps one already recorded (an overlap would make the result ambiguous).
 func (cs *ChangeSet) addEdit(start, length int, replacement string) error {
+	if err := checkUTF8(replacement); err != nil {
+		return fmt.Errorf("setay: %w", err)
+	}
 	newEnd := start + length
 	for _, e := range cs.edits {
 		if start < e.start+e.length && e.start < newEnd {

@@ -4,11 +4,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	setay "github.com/aki-kuramoto/setay-go"
 )
@@ -293,8 +295,15 @@ func parseSetayToValue(source string, resolveVars bool) (*Value, error) {
 	if resolveVars {
 		setay.RegisterVariableResolver(nil) // use env vars only
 	}
+	if !utf8.ValidString(source) {
+		return nil, errors.New("the input is not valid UTF-8")
+	}
 	doc, err := setay.Parse(source)
 	if err != nil {
+		// ParseDocument tells an unterminated string or a limit apart from other errors.
+		if _, docErr := setay.ParseDocument(source); docErr != nil {
+			err = docErr
+		}
 		return nil, err
 	}
 	return astDictToValue(doc.Dict, []rune(source)), nil

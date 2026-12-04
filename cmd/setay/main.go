@@ -15,6 +15,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/aki-kuramoto/setay-go/internal/atomicfile"
 )
 
 // noBackup is set to true when the -w flag is specified.
@@ -96,8 +99,14 @@ func fmtFile(path string) {
 	}
 
 	source := string(data)
+	if !utf8.ValidString(source) {
+		// Formatting would replace the stray bytes with U+FFFD.
+		fmt.Fprintf(os.Stderr, "warning: %s is not valid UTF-8\n", path)
+		return
+	}
 	doc, parseErr := Parse(source)
 	if parseErr != nil {
+		parseErr = limitError(source, parseErr)
 		fmt.Fprintf(os.Stderr, "warning: parse error in %s: %v\n", path, parseErr)
 		return
 	}
@@ -119,16 +128,23 @@ func fmtFile(path string) {
 		return
 	}
 
+	info, err := os.Stat(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot read %s: %v\n", path, err)
+		return
+	}
+	perm := info.Mode().Perm()
+
 	// Create backup unless -w is specified
 	if !noBackup {
 		bakPath := path + ".bak"
-		if err := os.WriteFile(bakPath, data, 0644); err != nil {
+		if err := atomicfile.Write(bakPath, data, perm); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: cannot create backup %s: %v\n", bakPath, err)
 			return
 		}
 	}
 
-	if err := os.WriteFile(path, []byte(formatted), 0644); err != nil {
+	if err := atomicfile.Write(path, []byte(formatted), perm); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: cannot write %s: %v\n", path, err)
 	}
 }
