@@ -1,8 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -131,9 +135,16 @@ type token struct {
 type lexer struct {
 	input []rune
 	pos   int
+	err   error // the first text that is no token
 }
 
-func lex(input string) []token {
+func (l *lexer) fail(pos int, format string, args ...interface{}) {
+	if l.err == nil {
+		l.err = fmt.Errorf("%s at position %d", fmt.Sprintf(format, args...), pos)
+	}
+}
+
+func lex(input string) ([]token, error) {
 	l := &lexer{input: []rune(input)}
 	var tokens []token
 	for {
@@ -145,7 +156,7 @@ func lex(input string) []token {
 		tok := l.next()
 		tokens = append(tokens, tok)
 	}
-	return tokens
+	return tokens, l.err
 }
 
 func (l *lexer) skipWS() {
@@ -234,6 +245,7 @@ func (l *lexer) next() token {
 			l.pos++
 			return token{kind: tokNeq, text: "!=", pos: start}
 		}
+		l.fail(start, "unexpected %q", "!")
 		return token{kind: tokIdent, text: "!", pos: start}
 	case r == '=':
 		l.pos++
@@ -241,6 +253,7 @@ func (l *lexer) next() token {
 			l.pos++
 			return token{kind: tokEq, text: "==", pos: start}
 		}
+		l.fail(start, "unexpected %q (assignment is not supported; equality is ==)", "=")
 		return token{kind: tokIdent, text: "=", pos: start}
 	case r == '$':
 		l.pos++
@@ -249,12 +262,13 @@ func (l *lexer) next() token {
 		return l.lexDqString(start)
 	case r == '\'':
 		return l.lexSqString(start)
-	case unicode.IsDigit(r) || (r == '-' && l.pos+1 < len(l.input) && unicode.IsDigit(l.input[l.pos+1])):
+	case unicode.IsDigit(r):
 		return l.lexNumber(start)
 	case r == '_' || unicode.IsLetter(r):
 		return l.lexIdent(start)
 	default:
 		l.pos++
+		l.fail(start, "unexpected %q", string(r))
 		return token{kind: tokIdent, text: string(r), pos: start}
 	}
 }
@@ -262,33 +276,84 @@ func (l *lexer) next() token {
 func (l *lexer) lexDqString(start int) token {
 	l.pos++ // skip opening "
 	var sb strings.Builder
-	for l.pos < len(l.input) {
+	for {
+		if l.pos >= len(l.input) {
+			l.fail(start, "unterminated string")
+			break
+		}
 		r := l.input[l.pos]
 		if r == '"' {
 			l.pos++
 			break
 		}
-		if r == '\\' && l.pos+1 < len(l.input) {
-			l.pos++
-			switch l.input[l.pos] {
-			case 'n':
-				sb.WriteByte('\n')
-			case 't':
-				sb.WriteByte('\t')
-			case '"':
-				sb.WriteByte('"')
-			case '\\':
-				sb.WriteByte('\\')
-			default:
-				sb.WriteRune(l.input[l.pos])
-			}
-			l.pos++
-		} else {
+		if r != '\\' {
 			sb.WriteRune(r)
 			l.pos++
+			continue
+		}
+		at := l.pos
+		esc := l.escape()
+		if r, ok := surrogatePair(esc, l.peekEscape()); ok {
+			l.escape()
+			sb.WriteRune(r)
+			continue
+		}
+		switch esc {
+		case `\b`:
+			sb.WriteByte('\b')
+		case `\f`:
+			sb.WriteByte('\f')
+		case `\(`:
+			l.fail(at, "string interpolation is not supported")
+		default:
+			s, ok := decodeFilterEscape(esc)
+			if !ok {
+				l.fail(at, "invalid escape %s", esc)
+			}
+			sb.WriteString(s)
 		}
 	}
 	return token{kind: tokString, text: sb.String(), pos: start}
+}
+
+// escape reads one escape sequence, which starts at the current position.
+func (l *lexer) escape() string {
+	start := l.pos
+	l.pos += 2
+	if start+1 < len(l.input) {
+		l.pos += map[rune]int{'x': 2, 'u': 4, 'U': 8}[l.input[start+1]]
+	}
+	if l.pos > len(l.input) {
+		l.pos = len(l.input)
+	}
+	return string(l.input[start:l.pos])
+}
+
+func (l *lexer) peekEscape() string {
+	if l.pos >= len(l.input) || l.input[l.pos] != '\\' {
+		return ""
+	}
+	start := l.pos
+	esc := l.escape()
+	l.pos = start
+	return esc
+}
+
+// decodeFilterEscape decodes an escape as setay does. The grammar has not looked
+// at this one, so it may also be none at all.
+func decodeFilterEscape(esc string) (string, bool) {
+	if len(esc) < 2 {
+		return "", false
+	}
+	c := esc[1]
+	letter := c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+	if c <= ' ' || c >= 0x7F || letter && !strings.ContainsRune("0nrtxuU", rune(c)) {
+		return "", false
+	}
+	if n, isHex := map[byte]int{'x': 4, 'u': 6, 'U': 10}[c]; isHex && len(esc) != n {
+		return "", false
+	}
+	return decodeEscape(esc)
 }
 
 func (l *lexer) lexSqString(start int) token {
@@ -303,13 +368,13 @@ func (l *lexer) lexSqString(start int) token {
 		sb.WriteRune(r)
 		l.pos++
 	}
+	if l.pos == start+1 || l.input[l.pos-1] != '\'' {
+		l.fail(start, "unterminated string")
+	}
 	return token{kind: tokString, text: sb.String(), pos: start}
 }
 
 func (l *lexer) lexNumber(start int) token {
-	if l.input[l.pos] == '-' {
-		l.pos++
-	}
 	for l.pos < len(l.input) && unicode.IsDigit(l.input[l.pos]) {
 		l.pos++
 	}
@@ -317,6 +382,18 @@ func (l *lexer) lexNumber(start int) token {
 		l.pos++
 		for l.pos < len(l.input) && unicode.IsDigit(l.input[l.pos]) {
 			l.pos++
+		}
+	}
+	if l.pos < len(l.input) && (l.input[l.pos] == 'e' || l.input[l.pos] == 'E') {
+		end := l.pos + 1
+		if end < len(l.input) && (l.input[end] == '+' || l.input[end] == '-') {
+			end++
+		}
+		if end < len(l.input) && unicode.IsDigit(l.input[end]) {
+			for end < len(l.input) && unicode.IsDigit(l.input[end]) {
+				end++
+			}
+			l.pos = end
 		}
 	}
 	return token{kind: tokNumber, text: string(l.input[start:l.pos]), pos: start}
@@ -330,6 +407,7 @@ func (l *lexer) lexDollarIdent(start int) token {
 	}
 	if l.pos == nameStart {
 		// bare '$' with no following ident
+		l.fail(start, "expected a name after %q", "$")
 		return token{kind: tokIdent, text: "$", pos: start}
 	}
 	name := string(l.input[nameStart:l.pos])
@@ -366,7 +444,10 @@ type parser struct {
 }
 
 func parseFilter(expr string) (*filter, error) {
-	tokens := lex(expr)
+	tokens, err := lex(expr)
+	if err != nil {
+		return nil, err
+	}
 	p := &parser{tokens: tokens}
 	f, err := p.parseExpr()
 	if err != nil {
@@ -488,13 +569,33 @@ func (p *parser) parseCmp() (*filter, error) {
 }
 
 func (p *parser) parseAdd() (*filter, error) {
-	left, err := p.parseUnary()
+	left, err := p.parseMul()
 	if err != nil {
 		return nil, err
 	}
 	for {
 		switch p.peek().kind {
 		case tokPlus, tokMinus:
+			op := p.consume().text
+			right, err := p.parseMul()
+			if err != nil {
+				return nil, err
+			}
+			left = &filter{kind: fBinOp, op: op, left: left, right: right}
+		default:
+			return left, nil
+		}
+	}
+}
+
+func (p *parser) parseMul() (*filter, error) {
+	left, err := p.parseUnary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		switch p.peek().kind {
+		case tokStar, tokSlash, tokPercent:
 			op := p.consume().text
 			right, err := p.parseUnary()
 			if err != nil {
@@ -508,15 +609,55 @@ func (p *parser) parseAdd() (*filter, error) {
 }
 
 func (p *parser) parseUnary() (*filter, error) {
-	if p.peek().kind == tokNot {
+	switch p.peek().kind {
+	case tokNot:
+		// "not x", or the builtin on its own as in ".x | not".
 		p.consume()
+		if !p.atOperand() {
+			return &filter{kind: fBuiltin, builtinName: "not"}, nil
+		}
 		inner, err := p.parsePostfix()
 		if err != nil {
 			return nil, err
 		}
 		return &filter{kind: fBuiltin, builtinName: "not", builtinArgs: []*filter{inner}}, nil
+	case tokMinus:
+		p.consume()
+		inner, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		zero := &filter{kind: fLiteral, literal: intValue(new(big.Int))}
+		return &filter{kind: fBinOp, op: "-", left: zero, right: inner}, nil
 	}
 	return p.parsePostfix()
+}
+
+// atOperand reports whether an expression starts here.
+func (p *parser) atOperand() bool {
+	switch tok := p.peek(); tok.kind {
+	case tokDot, tokDotDot, tokLBracket, tokLBrace, tokLParen, tokNull, tokTrue, tokFalse,
+		tokNumber, tokString, tokDollarIdent:
+		return true
+	case tokIdent:
+		return tok.text != "then" && tok.text != "else" && tok.text != "end" && tok.text != "catch"
+	}
+	return false
+}
+
+// atFieldName reports whether a field name follows directly after dot. After a
+// space, as in "if . then", it is not a field name.
+func (p *parser) atFieldName(dot token) bool {
+	return p.peek().pos == dot.pos+1 && (isName(p.peek()) || p.peek().kind == tokString)
+}
+
+// isName reports whether tok is a name; the keywords are names too where one is expected.
+func isName(tok token) bool {
+	switch tok.kind {
+	case tokIdent, tokAnd, tokOr, tokNot, tokNull, tokTrue, tokFalse:
+		return true
+	}
+	return false
 }
 
 // parsePostfix: handles ? optional suffix and chained field/index access.
@@ -582,8 +723,11 @@ func (p *parser) parsePrimary() (*filter, error) {
 		return &filter{kind: fLiteral, literal: &Value{kind: kindBool, boolVal: false}}, nil
 	case tokNumber:
 		p.consume()
-		f, _ := strconv.ParseFloat(tok.text, 64)
-		return &filter{kind: fLiteral, literal: &Value{kind: kindNumber, numText: tok.text, numFloat: f}}, nil
+		num, err := decimalValue(tok.text)
+		if err != nil {
+			return nil, fmt.Errorf("invalid number: %q", tok.text)
+		}
+		return &filter{kind: fLiteral, literal: num}, nil
 	case tokString:
 		p.consume()
 		return &filter{kind: fLiteral, literal: &Value{kind: kindString, strVal: tok.text}}, nil
@@ -593,17 +737,18 @@ func (p *parser) parsePrimary() (*filter, error) {
 		return &filter{kind: fVar, fieldName: tok.text}, nil
 	case tokIdent:
 		return p.parseBuiltinOrIdent()
-	case tokNot:
+	case tokDotDot:
 		p.consume()
-		// "not" as standalone builtin (maps input truthy → bool)
-		return &filter{kind: fBuiltin, builtinName: "not", builtinArgs: nil}, nil
+		return &filter{kind: fBuiltin, builtinName: "recurse"}, nil
+	case tokEOF:
+		return nil, errors.New("unexpected end of the filter")
 	}
 
-	return nil, fmt.Errorf("unexpected token %q", tok.text)
+	return nil, fmt.Errorf("unexpected token %q at position %d", tok.text, tok.pos)
 }
 
 func (p *parser) parseDotExpr() (*filter, error) {
-	p.consume() // consume '.'
+	dot := p.consume() // consume '.'
 
 	// Check for .[..] or .[]
 	if p.peek().kind == tokLBracket {
@@ -611,7 +756,7 @@ func (p *parser) parseDotExpr() (*filter, error) {
 	}
 
 	// .foo or . (identity)
-	if p.peek().kind == tokIdent || p.peek().kind == tokString {
+	if p.atFieldName(dot) {
 		tok := p.consume()
 		opt := false
 		if p.peek().kind == tokQuestion {
@@ -627,13 +772,13 @@ func (p *parser) parseDotExpr() (*filter, error) {
 
 // parseDotSuffix parses a chained .foo or .[n] after an existing expression.
 func (p *parser) parseDotSuffix() (*filter, error) {
-	p.consume() // consume '.'
+	dot := p.consume() // consume '.'
 
 	if p.peek().kind == tokLBracket {
 		return p.parseBracketSuffix()
 	}
 
-	if p.peek().kind == tokIdent || p.peek().kind == tokString {
+	if p.atFieldName(dot) {
 		tok := p.consume()
 		opt := false
 		if p.peek().kind == tokQuestion {
@@ -660,7 +805,10 @@ func (p *parser) parseBracketSuffix() (*filter, error) {
 	tok := p.peek()
 	if tok.kind == tokNumber {
 		p.consume()
-		n, _ := strconv.Atoi(tok.text)
+		n, err := strconv.Atoi(tok.text)
+		if err != nil {
+			return nil, fmt.Errorf("invalid index %s", tok.text)
+		}
 		if _, err := p.expect(tokRBracket); err != nil {
 			return nil, err
 		}
@@ -674,7 +822,10 @@ func (p *parser) parseBracketSuffix() (*filter, error) {
 		if err != nil {
 			return nil, err
 		}
-		n, _ := strconv.Atoi(numTok.text)
+		n, err := strconv.Atoi(numTok.text)
+		if err != nil {
+			return nil, fmt.Errorf("invalid index -%s", numTok.text)
+		}
 		if _, err := p.expect(tokRBracket); err != nil {
 			return nil, err
 		}
@@ -732,6 +883,9 @@ func (p *parser) parseBuiltinOrIdent() (*filter, error) {
 		}
 	}
 
+	if err := checkBuiltin(name, len(args)); err != nil {
+		return nil, err
+	}
 	return &filter{kind: fBuiltin, builtinName: name, builtinArgs: args}, nil
 }
 
@@ -784,7 +938,7 @@ func (p *parser) parseArrayConstruct() (*filter, error) {
 	p.consume() // [
 	if p.peek().kind == tokRBracket {
 		p.consume()
-		return &filter{kind: fArray, inner: &filter{kind: fLiteral, literal: &Value{kind: kindNull}}}, nil
+		return &filter{kind: fArray, inner: &filter{kind: fBuiltin, builtinName: "empty"}}, nil
 	}
 	inner, err := p.parseExpr()
 	if err != nil {
@@ -802,7 +956,7 @@ func (p *parser) parseObjectConstruct() (*filter, error) {
 	for p.peek().kind != tokRBrace && p.peek().kind != tokEOF {
 		var of objField
 		tok := p.peek()
-		if tok.kind == tokString || tok.kind == tokIdent {
+		if tok.kind == tokString || isName(tok) {
 			p.consume()
 			of.key = tok.text
 		} else if tok.kind == tokLParen {
@@ -825,6 +979,8 @@ func (p *parser) parseObjectConstruct() (*filter, error) {
 				return nil, err
 			}
 			of.valueExp = valF
+		} else if of.keyExpr != nil {
+			return nil, errors.New("expected ':' after a computed object key")
 		} else {
 			// shorthand: {foo} = {foo: .foo}
 			of.valueExp = &filter{kind: fField, fieldName: of.key}
@@ -873,13 +1029,13 @@ func evalFilter(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		return items, nil
 
 	case fVar:
-		// $name — look up in ctx.args; return null if undefined
+		// $name — look up in ctx.args
 		if ctx.args != nil {
 			if v, ok := ctx.args[f.fieldName]; ok {
 				return []*Value{v}, nil
 			}
 		}
-		return []*Value{{kind: kindNull}}, nil
+		return nil, fmt.Errorf("$%s is not defined (see --arg and --argjson)", f.fieldName)
 
 	case fPipe:
 		lefts, err := evalFilter(f.left, input, ctx)
@@ -905,7 +1061,9 @@ func evalFilter(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		if err != nil {
 			return nil, err
 		}
-		return append(lefts, rights...), nil
+		// lefts may be the items of a list itself; appending to it would write there.
+		both := make([]*Value, 0, len(lefts)+len(rights))
+		return append(append(both, lefts...), rights...), nil
 
 	case fOptional:
 		results, _ := evalFilter(f.inner, input, ctx)
@@ -1010,7 +1168,7 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		if err != nil {
 			return nil, err
 		}
-		return []*Value{{kind: kindNumber, numText: strconv.Itoa(n), numFloat: float64(n)}}, nil
+		return []*Value{intValue(big.NewInt(int64(n)))}, nil
 
 	case "type":
 		return []*Value{{kind: kindString, strVal: input.typeName()}}, nil
@@ -1074,11 +1232,11 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 			return []*Value{input}, nil
 		}
 		if input.kind == kindString {
-			f, err := strconv.ParseFloat(input.strVal, 64)
+			num, err := decimalValue(input.strVal)
 			if err != nil {
 				return nil, fmt.Errorf("invalid number: %q", input.strVal)
 			}
-			return []*Value{{kind: kindNumber, numText: input.strVal, numFloat: f}}, nil
+			return []*Value{num}, nil
 		}
 		return nil, fmt.Errorf("cannot convert %s to number", input.typeName())
 
@@ -1086,20 +1244,23 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		if input.kind != kindString {
 			return nil, fmt.Errorf("ascii_downcase requires string, got %s", input.typeName())
 		}
-		return []*Value{{kind: kindString, strVal: strings.ToLower(input.strVal)}}, nil
+		return []*Value{{kind: kindString, strVal: mapASCII(input.strVal, 'A', 'Z', 'a'-'A')}}, nil
 
 	case "ascii_upcase":
 		if input.kind != kindString {
 			return nil, fmt.Errorf("ascii_upcase requires string, got %s", input.typeName())
 		}
-		return []*Value{{kind: kindString, strVal: strings.ToUpper(input.strVal)}}, nil
+		return []*Value{{kind: kindString, strVal: mapASCII(input.strVal, 'a', 'z', 'A'-'a')}}, nil
 
 	case "ltrimstr":
 		if len(f.builtinArgs) == 0 {
 			return nil, fmt.Errorf("ltrimstr requires an argument")
 		}
 		args, err := evalFilter(f.builtinArgs[0], input, ctx)
-		if err != nil || len(args) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		if len(args) == 0 || args[0].kind != kindString {
 			return []*Value{input}, nil
 		}
 		prefix := args[0].strVal
@@ -1113,7 +1274,10 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 			return nil, fmt.Errorf("rtrimstr requires an argument")
 		}
 		args, err := evalFilter(f.builtinArgs[0], input, ctx)
-		if err != nil || len(args) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		if len(args) == 0 || args[0].kind != kindString {
 			return []*Value{input}, nil
 		}
 		suffix := args[0].strVal
@@ -1126,36 +1290,36 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		if len(f.builtinArgs) == 0 {
 			return nil, fmt.Errorf("startswith requires an argument")
 		}
-		args, err := evalFilter(f.builtinArgs[0], input, ctx)
-		if err != nil || len(args) == 0 {
+		arg, ok, err := stringArg(f, input, ctx)
+		if err != nil || !ok {
 			return nil, err
 		}
-		ok := input.kind == kindString && strings.HasPrefix(input.strVal, args[0].strVal)
+		ok = input.kind == kindString && strings.HasPrefix(input.strVal, arg)
 		return []*Value{{kind: kindBool, boolVal: ok}}, nil
 
 	case "endswith":
 		if len(f.builtinArgs) == 0 {
 			return nil, fmt.Errorf("endswith requires an argument")
 		}
-		args, err := evalFilter(f.builtinArgs[0], input, ctx)
-		if err != nil || len(args) == 0 {
+		arg, ok, err := stringArg(f, input, ctx)
+		if err != nil || !ok {
 			return nil, err
 		}
-		ok := input.kind == kindString && strings.HasSuffix(input.strVal, args[0].strVal)
+		ok = input.kind == kindString && strings.HasSuffix(input.strVal, arg)
 		return []*Value{{kind: kindBool, boolVal: ok}}, nil
 
 	case "split":
 		if len(f.builtinArgs) == 0 {
 			return nil, fmt.Errorf("split requires an argument")
 		}
-		args, err := evalFilter(f.builtinArgs[0], input, ctx)
-		if err != nil || len(args) == 0 {
+		arg, ok, err := stringArg(f, input, ctx)
+		if err != nil || !ok {
 			return nil, err
 		}
 		if input.kind != kindString {
 			return nil, fmt.Errorf("split requires string input")
 		}
-		parts := strings.Split(input.strVal, args[0].strVal)
+		parts := strings.Split(input.strVal, arg)
 		arr := make([]*Value, len(parts))
 		for i, p := range parts {
 			arr[i] = &Value{kind: kindString, strVal: p}
@@ -1166,17 +1330,23 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		if len(f.builtinArgs) == 0 {
 			return nil, fmt.Errorf("join requires an argument")
 		}
-		args, err := evalFilter(f.builtinArgs[0], input, ctx)
-		if err != nil || len(args) == 0 {
+		arg, ok, err := stringArg(f, input, ctx)
+		if err != nil || !ok {
 			return nil, err
 		}
-		sep := args[0].strVal
+		sep := arg
 		if input.kind != kindArray {
 			return nil, fmt.Errorf("join requires array input")
 		}
 		var parts []string
 		for _, item := range input.arrVal {
-			parts = append(parts, item.strVal)
+			text := ""
+			if item.kind != kindNull {
+				if text, err = scalarText(item); err != nil {
+					return nil, fmt.Errorf("join: %w", err)
+				}
+			}
+			parts = append(parts, text)
 		}
 		return []*Value{{kind: kindString, strVal: strings.Join(parts, sep)}}, nil
 
@@ -1188,14 +1358,16 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		if err != nil || len(args) == 0 {
 			return nil, err
 		}
-		key := args[0].strVal
 		switch input.kind {
 		case kindDict:
-			_, ok := input.dictVals[key]
+			if args[0].kind != kindString {
+				return nil, fmt.Errorf("has requires a string for an object, got %s", args[0].typeName())
+			}
+			_, ok := input.dictVals[args[0].strVal]
 			return []*Value{{kind: kindBool, boolVal: ok}}, nil
 		case kindSet:
 			for _, k := range input.setKeys {
-				if k == key {
+				if setKeyText(k) == setKeyText(args[0]) {
 					return []*Value{{kind: kindBool, boolVal: true}}, nil
 				}
 			}
@@ -1219,7 +1391,18 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		if input.kind != kindArray {
 			return nil, fmt.Errorf("flatten requires array, got %s", input.typeName())
 		}
-		flat := flattenArray(input.arrVal)
+		depth := -1 // all the way
+		if len(f.builtinArgs) > 0 {
+			args, err := evalFilter(f.builtinArgs[0], input, ctx)
+			if err != nil || len(args) == 0 {
+				return nil, err
+			}
+			if args[0].kind != kindNumber || args[0].numFloat < 0 {
+				return nil, errors.New("flatten requires a depth of 0 or more")
+			}
+			depth = int(math.Min(args[0].numFloat, math.MaxInt32))
+		}
+		flat := flattenArray(input.arrVal, depth)
 		return []*Value{{kind: kindArray, arrVal: flat}}, nil
 
 	case "first":
@@ -1258,14 +1441,18 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		return nil, nil
 
 	case "add":
-		if input.kind != kindArray {
+		if input.kind == kindNull {
+			return []*Value{input}, nil
+		}
+		items, err := input.iterate()
+		if err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
 			return []*Value{{kind: kindNull}}, nil
 		}
-		if len(input.arrVal) == 0 {
-			return []*Value{{kind: kindNull}}, nil
-		}
-		acc := input.arrVal[0]
-		for _, v := range input.arrVal[1:] {
+		acc := items[0]
+		for _, v := range items[1:] {
 			var err error
 			acc, err = addValues(acc, v)
 			if err != nil {
@@ -1281,7 +1468,7 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		seen := map[string]bool{}
 		var out []*Value
 		for _, v := range input.arrVal {
-			key := valueToSetayString(v)
+			key := comparisonText(v)
 			if !seen[key] {
 				seen[key] = true
 				out = append(out, v)
@@ -1294,7 +1481,8 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		v := &Value{kind: kindDict, dictVals: make(map[string]*Value)}
 		for _, e := range os.Environ() {
 			parts := strings.SplitN(e, "=", 2)
-			if len(parts) == 2 {
+			// Windows has names such as "=C:", which come out empty here.
+			if len(parts) == 2 && parts[0] != "" && v.dictVals[parts[0]] == nil {
 				v.dictKeys = append(v.dictKeys, parts[0])
 				v.dictVals[parts[0]] = &Value{kind: kindString, strVal: parts[1]}
 			}
@@ -1311,7 +1499,7 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 				kind:     kindDict,
 				dictKeys: []string{"name", "value"},
 				dictVals: map[string]*Value{
-					"name":  {kind: kindString, strVal: k},
+					"name":  {kind: kindString, strVal: k, written: input.keysWritten[k]},
 					"value": input.dictVals[k],
 				},
 			}
@@ -1326,22 +1514,25 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		result := &Value{kind: kindDict, dictVals: make(map[string]*Value)}
 		for _, entry := range input.arrVal {
 			if entry.kind != kindDict {
-				continue
+				return nil, fmt.Errorf("from_entries requires objects with a name and a value, got %s", entry.typeName())
 			}
 			// Accept "name"/"key" and "value"
-			var key string
-			if v, ok := entry.dictVals["name"]; ok {
-				key = v.strVal
-			} else if v, ok := entry.dictVals["key"]; ok {
-				key = v.strVal
+			name, ok := entry.dictVals["name"]
+			if !ok {
+				name, ok = entry.dictVals["key"]
+			}
+			if !ok {
+				return nil, errors.New("from_entries: an entry has no name")
+			}
+			key, err := scalarText(name)
+			if err != nil {
+				return nil, fmt.Errorf("from_entries: %w", err)
 			}
 			val := entry.dictVals["value"]
-			if key != "" && val != nil {
-				if _, exists := result.dictVals[key]; !exists {
-					result.dictKeys = append(result.dictKeys, key)
-				}
-				result.dictVals[key] = val
+			if val == nil {
+				val = &Value{kind: kindNull}
 			}
+			result.setEntry(key, name.written, val)
 		}
 		return []*Value{result}, nil
 
@@ -1365,55 +1556,39 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		if input.kind != kindArray {
 			return nil, fmt.Errorf("sort requires array, got %s", input.typeName())
 		}
-		sorted := make([]*Value, len(input.arrVal))
-		copy(sorted, input.arrVal)
-		sortValues(sorted)
-		return []*Value{{kind: kindArray, arrVal: sorted}}, nil
+		return []*Value{{kind: kindArray, arrVal: sortedByKeys(input.arrVal, input.arrVal)}}, nil
 
 	case "sort_by":
 		if len(f.builtinArgs) == 0 || input.kind != kindArray {
 			return nil, fmt.Errorf("sort_by requires an argument and array input")
 		}
-		sorted := make([]*Value, len(input.arrVal))
-		copy(sorted, input.arrVal)
-		sortValuesByFilter(sorted, f.builtinArgs[0], ctx)
-		return []*Value{{kind: kindArray, arrVal: sorted}}, nil
+		keys, err := sortKeys(f.builtinArgs[0], input.arrVal, ctx)
+		if err != nil {
+			return nil, err
+		}
+		return []*Value{{kind: kindArray, arrVal: sortedByKeys(input.arrVal, keys)}}, nil
 
 	case "group_by":
 		if len(f.builtinArgs) == 0 || input.kind != kindArray {
 			return nil, fmt.Errorf("group_by requires an argument and array input")
 		}
-		type group struct {
-			key string
-			val *Value
-			arr []*Value
+		keys, err := sortKeys(f.builtinArgs[0], input.arrVal, ctx)
+		if err != nil {
+			return nil, err
 		}
-		var groups []group
-		keyMap := map[string]int{}
-		for _, item := range input.arrVal {
-			ks, _ := evalFilter(f.builtinArgs[0], item, ctx)
-			keyStr := ""
-			if len(ks) > 0 {
-				keyStr = valueToSetayString(ks[0])
+		var groups []*Value
+		byKey := map[string]*Value{}
+		for i, item := range input.arrVal {
+			key := comparisonText(keys[i])
+			group := byKey[key]
+			if group == nil {
+				group = &Value{kind: kindArray}
+				byKey[key] = group
+				groups = append(groups, group)
 			}
-			if idx, ok := keyMap[keyStr]; ok {
-				groups[idx].arr = append(groups[idx].arr, item)
-			} else {
-				var keyVal *Value
-				if len(ks) > 0 {
-					keyVal = ks[0]
-				} else {
-					keyVal = &Value{kind: kindNull}
-				}
-				keyMap[keyStr] = len(groups)
-				groups = append(groups, group{key: keyStr, val: keyVal, arr: []*Value{item}})
-			}
+			group.arrVal = append(group.arrVal, item)
 		}
-		out := make([]*Value, len(groups))
-		for i, g := range groups {
-			out[i] = &Value{kind: kindArray, arrVal: g.arr}
-		}
-		return []*Value{{kind: kindArray, arrVal: out}}, nil
+		return []*Value{{kind: kindArray, arrVal: groups}}, nil
 
 	case "min_by", "max_by":
 		if len(f.builtinArgs) == 0 || input.kind != kindArray {
@@ -1423,17 +1598,15 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 			return []*Value{{kind: kindNull}}, nil
 		}
 		isMin := f.builtinName == "min_by"
-		best := input.arrVal[0]
-		bestKeys, _ := evalFilter(f.builtinArgs[0], best, ctx)
-		for _, item := range input.arrVal[1:] {
-			ks, _ := evalFilter(f.builtinArgs[0], item, ctx)
-			if len(ks) == 0 || len(bestKeys) == 0 {
-				continue
-			}
-			cmp := compareValues(ks[0], bestKeys[0])
+		keys, err := sortKeys(f.builtinArgs[0], input.arrVal, ctx)
+		if err != nil {
+			return nil, err
+		}
+		best, bestKey := input.arrVal[0], keys[0]
+		for i, item := range input.arrVal {
+			cmp := compareValues(keys[i], bestKey)
 			if (isMin && cmp < 0) || (!isMin && cmp > 0) {
-				best = item
-				bestKeys = ks
+				best, bestKey = item, keys[i]
 			}
 		}
 		return []*Value{best}, nil
@@ -1455,9 +1628,12 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 	case "error":
 		msg := "error"
 		if len(f.builtinArgs) > 0 {
-			rs, _ := evalFilter(f.builtinArgs[0], input, ctx)
+			rs, err := evalFilter(f.builtinArgs[0], input, ctx)
+			if err != nil {
+				return nil, err
+			}
 			if len(rs) > 0 {
-				msg = rs[0].strVal
+				msg = setKeyText(rs[0])
 			}
 		} else if input.kind == kindString {
 			msg = input.strVal
@@ -1580,72 +1756,10 @@ func evalBuiltin(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 		return []*Value{{kind: kindBool, boolVal: true}}, nil
 
 	case "range":
-		var from, to, step float64
-		step = 1
-		if len(f.builtinArgs) == 1 {
-			rs, _ := evalFilter(f.builtinArgs[0], input, ctx)
-			if len(rs) > 0 {
-				to = rs[0].numFloat
-			}
-		} else if len(f.builtinArgs) >= 2 {
-			rs0, _ := evalFilter(f.builtinArgs[0], input, ctx)
-			rs1, _ := evalFilter(f.builtinArgs[1], input, ctx)
-			if len(rs0) > 0 {
-				from = rs0[0].numFloat
-			}
-			if len(rs1) > 0 {
-				to = rs1[0].numFloat
-			}
-			if len(f.builtinArgs) >= 3 {
-				rs2, _ := evalFilter(f.builtinArgs[2], input, ctx)
-				if len(rs2) > 0 {
-					step = rs2[0].numFloat
-				}
-			}
-		}
-		var out []*Value
-		for i := from; i < to; i += step {
-			out = append(out, &Value{kind: kindNumber, numFloat: i, numText: strconv.FormatFloat(i, 'g', -1, 64)})
-		}
-		return out, nil
+		return evalRange(f, input, ctx)
 	}
 
-	// Unknown builtin — return input unchanged (graceful degradation)
-	return []*Value{input}, nil
-}
-
-func evalObjectConstruct(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
-	result := &Value{kind: kindDict, dictVals: make(map[string]*Value)}
-	for _, of := range f.objFields {
-		var key string
-		if of.keyExpr != nil {
-			ks, err := evalFilter(of.keyExpr, input, ctx)
-			if err != nil {
-				return nil, err
-			}
-			if len(ks) == 0 {
-				continue
-			}
-			key = ks[0].strVal
-		} else {
-			key = of.key
-		}
-		vals, err := evalFilter(of.valueExp, input, ctx)
-		if err != nil {
-			return nil, err
-		}
-		var val *Value
-		if len(vals) > 0 {
-			val = vals[0]
-		} else {
-			val = &Value{kind: kindNull}
-		}
-		if _, exists := result.dictVals[key]; !exists {
-			result.dictKeys = append(result.dictKeys, key)
-		}
-		result.dictVals[key] = val
-	}
-	return []*Value{result}, nil
+	return nil, fmt.Errorf("unknown function %q", f.builtinName)
 }
 
 func evalBinOp(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
@@ -1657,10 +1771,21 @@ func evalBinOp(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(lefts) == 0 || len(rights) == 0 {
-		return nil, nil
+	// Each output of one side meets each of the other.
+	var results []*Value
+	for _, r := range rights {
+		for _, l := range lefts {
+			rs, err := applyBinOp(f, l, r)
+			if err != nil {
+				return nil, err
+			}
+			results = append(results, rs...)
+		}
 	}
-	l, r := lefts[0], rights[0]
+	return results, nil
+}
+
+func applyBinOp(f *filter, l, r *Value) ([]*Value, error) {
 	switch f.op {
 	case "==":
 		return []*Value{{kind: kindBool, boolVal: valuesEqual(l, r)}}, nil
@@ -1684,35 +1809,33 @@ func evalBinOp(f *filter, input *Value, ctx evalContext) ([]*Value, error) {
 			return nil, err
 		}
 		return []*Value{v}, nil
-	case "-":
-		if l.kind == kindNumber && r.kind == kindNumber {
-			res := l.numFloat - r.numFloat
-			return []*Value{{kind: kindNumber, numFloat: res, numText: strconv.FormatFloat(res, 'g', -1, 64)}}, nil
-		}
-		return nil, fmt.Errorf("cannot subtract %s from %s", r.typeName(), l.typeName())
-	case "*":
-		if l.kind == kindNumber && r.kind == kindNumber {
-			res := l.numFloat * r.numFloat
-			return []*Value{{kind: kindNumber, numFloat: res, numText: strconv.FormatFloat(res, 'g', -1, 64)}}, nil
-		}
-		return nil, fmt.Errorf("cannot multiply %s by %s", l.typeName(), r.typeName())
-	case "/":
-		if l.kind == kindNumber && r.kind == kindNumber {
-			if r.numFloat == 0 {
-				return nil, fmt.Errorf("division by zero")
+	case "-", "*", "/", "%":
+		if l.kind != kindNumber || r.kind != kindNumber {
+			switch f.op {
+			case "-":
+				return nil, fmt.Errorf("cannot subtract %s from %s", r.typeName(), l.typeName())
+			case "*":
+				return nil, fmt.Errorf("cannot multiply %s by %s", l.typeName(), r.typeName())
+			case "/":
+				return nil, fmt.Errorf("cannot divide %s by %s", l.typeName(), r.typeName())
 			}
-			res := l.numFloat / r.numFloat
-			return []*Value{{kind: kindNumber, numFloat: res, numText: strconv.FormatFloat(res, 'g', -1, 64)}}, nil
+			return nil, fmt.Errorf("cannot modulo %s by %s", l.typeName(), r.typeName())
 		}
-		return nil, fmt.Errorf("cannot divide %s by %s", l.typeName(), r.typeName())
-	case "%":
-		if l.kind == kindNumber && r.kind == kindNumber {
-			res := float64(int64(l.numFloat) % int64(r.numFloat))
-			return []*Value{{kind: kindNumber, numFloat: res, numText: strconv.FormatFloat(res, 'g', -1, 64)}}, nil
+		v, err := arithmetic(f.op, l, r)
+		if err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("cannot modulo %s by %s", l.typeName(), r.typeName())
+		return []*Value{v}, nil
 	}
 	return nil, fmt.Errorf("unknown operator: %s", f.op)
+}
+
+// insideDq writes a string value as the inside of a double-quoted string.
+func insideDq(v *Value) string {
+	if v.written != "" {
+		return v.written[1 : len(v.written)-1]
+	}
+	return escapeDq(v.strVal)
 }
 
 func addValues(l, r *Value) (*Value, error) {
@@ -1722,10 +1845,13 @@ func addValues(l, r *Value) (*Value, error) {
 	case r.kind == kindNull:
 		return l, nil
 	case l.kind == kindNumber && r.kind == kindNumber:
-		res := l.numFloat + r.numFloat
-		return &Value{kind: kindNumber, numFloat: res, numText: strconv.FormatFloat(res, 'g', -1, 64)}, nil
+		return arithmetic("+", l, r)
 	case l.kind == kindString && r.kind == kindString:
-		return &Value{kind: kindString, strVal: l.strVal + r.strVal}, nil
+		sum := &Value{kind: kindString, strVal: l.strVal + r.strVal}
+		if l.written != "" || r.written != "" {
+			sum.written = `"` + insideDq(l) + insideDq(r) + `"`
+		}
+		return sum, nil
 	case l.kind == kindArray && r.kind == kindArray:
 		arr := make([]*Value, len(l.arrVal)+len(r.arrVal))
 		copy(arr, l.arrVal)
@@ -1734,14 +1860,10 @@ func addValues(l, r *Value) (*Value, error) {
 	case l.kind == kindDict && r.kind == kindDict:
 		result := &Value{kind: kindDict, dictVals: make(map[string]*Value)}
 		for _, k := range l.dictKeys {
-			result.dictKeys = append(result.dictKeys, k)
-			result.dictVals[k] = l.dictVals[k]
+			result.setEntry(k, l.keysWritten[k], l.dictVals[k])
 		}
 		for _, k := range r.dictKeys {
-			if _, exists := result.dictVals[k]; !exists {
-				result.dictKeys = append(result.dictKeys, k)
-			}
-			result.dictVals[k] = r.dictVals[k]
+			result.setEntry(k, r.keysWritten[k], r.dictVals[k])
 		}
 		return result, nil
 	}
@@ -1758,7 +1880,7 @@ func valuesEqual(l, r *Value) bool {
 	case kindBool:
 		return l.boolVal == r.boolVal
 	case kindNumber:
-		return l.numFloat == r.numFloat
+		return compareNumbers(l, r) == 0
 	case kindString:
 		return l.strVal == r.strVal
 	case kindArray:
@@ -1782,22 +1904,77 @@ func valuesEqual(l, r *Value) bool {
 			}
 		}
 		return true
+	case kindSet, kindTimestamp, kindVarRef:
+		return comparisonText(l) == comparisonText(r)
 	}
 	return false
 }
 
+// comparisonText is the text values are ordered and grouped by. It resembles the
+// setay notation, but quotes every string alike: the quotes that valueToSetayString
+// picks for the sake of reading the output back would affect the order. Likewise a
+// set's elements are in a fixed order here, and a timestamp is in UTC.
+func comparisonText(v *Value) string {
+	quote := func(s string) string { return `"` + escapeWith(s, `"\`) + `"` }
+	quoteKey := func(k string) string {
+		if isUnquotedKey(k) {
+			return k
+		}
+		return quote(k)
+	}
+	var parts []string
+	switch v.kind {
+	case kindNumber:
+		return numberKey(v)
+	case kindString:
+		return quote(v.strVal)
+	case kindArray:
+		for _, item := range v.arrVal {
+			parts = append(parts, comparisonText(item))
+		}
+		return "[ " + strings.Join(parts, ", ") + " ]"
+	case kindDict:
+		for _, k := range v.dictKeys {
+			parts = append(parts, quoteKey(k)+" = "+comparisonText(v.dictVals[k]))
+		}
+		return "{ " + strings.Join(parts, "; ") + " }"
+	case kindSet:
+		for _, k := range v.setKeys {
+			parts = append(parts, comparisonText(k)+"=")
+		}
+		sort.Strings(parts)
+		unique := parts[:0]
+		for i, p := range parts {
+			if i == 0 || p != parts[i-1] {
+				unique = append(unique, p)
+			}
+		}
+		return "{ " + strings.Join(unique, "; ") + " }"
+	case kindTimestamp:
+		if v.written == "" {
+			return `UtcTs("` + v.tsVal.UTC().Format("2006-01-02T15:04:05.000000000Z") + `")`
+		}
+	}
+	return valueToSetayString(v)
+}
+
 func compareValues(l, r *Value) int {
 	if l.kind == kindNumber && r.kind == kindNumber {
-		if l.numFloat < r.numFloat {
-			return -1
-		}
-		if l.numFloat > r.numFloat {
-			return 1
-		}
-		return 0
+		return compareNumbers(l, r)
 	}
-	ls := valueToSetayString(l)
-	rs := valueToSetayString(r)
+	if l.kind == kindString && r.kind == kindString {
+		return strings.Compare(l.strVal, r.strVal)
+	}
+	if l.kind == kindArray && r.kind == kindArray {
+		for i := 0; i < len(l.arrVal) && i < len(r.arrVal); i++ {
+			if cmp := compareValues(l.arrVal[i], r.arrVal[i]); cmp != 0 {
+				return cmp
+			}
+		}
+		return len(l.arrVal) - len(r.arrVal)
+	}
+	ls := comparisonText(l)
+	rs := comparisonText(r)
 	if ls < rs {
 		return -1
 	}
@@ -1807,43 +1984,25 @@ func compareValues(l, r *Value) int {
 	return 0
 }
 
-func flattenArray(arr []*Value) []*Value {
+// mapASCII shifts the characters from first to last by delta.
+func mapASCII(s string, first, last, delta rune) string {
+	return strings.Map(func(r rune) rune {
+		if r >= first && r <= last {
+			return r + delta
+		}
+		return r
+	}, s)
+}
+
+// flattenArray flattens up to depth levels of nesting, or all if depth is negative.
+func flattenArray(arr []*Value, depth int) []*Value {
 	var result []*Value
 	for _, v := range arr {
-		if v.kind == kindArray {
-			result = append(result, flattenArray(v.arrVal)...)
+		if v.kind == kindArray && depth != 0 {
+			result = append(result, flattenArray(v.arrVal, depth-1)...)
 		} else {
 			result = append(result, v)
 		}
 	}
 	return result
-}
-
-// sortValues sorts a slice of *Value in-place by their natural representation.
-func sortValues(arr []*Value) {
-	n := len(arr)
-	for i := 1; i < n; i++ {
-		for j := i; j > 0 && compareValues(arr[j], arr[j-1]) < 0; j-- {
-			arr[j], arr[j-1] = arr[j-1], arr[j]
-		}
-	}
-}
-
-func sortValuesByFilter(arr []*Value, f *filter, ctx evalContext) {
-	// insertion sort for simplicity
-	n := len(arr)
-	for i := 1; i < n; i++ {
-		for j := i; j > 0; j-- {
-			lk, _ := evalFilter(f, arr[j], ctx)
-			rk, _ := evalFilter(f, arr[j-1], ctx)
-			if len(lk) == 0 || len(rk) == 0 {
-				break
-			}
-			if compareValues(lk[0], rk[0]) < 0 {
-				arr[j], arr[j-1] = arr[j-1], arr[j]
-			} else {
-				break
-			}
-		}
-	}
 }

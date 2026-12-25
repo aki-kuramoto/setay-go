@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +29,7 @@ Options:
       --to-json               Output in JSON format instead of setay
       --output-set-as-object  JSON output: render Set as {"key":true} instead of ["key"]
       --resolve-vars          Resolve ${VAR} references from environment
+                              (default: keep them as written)
       --tab                   Indent with tab (default)
       --indent <n>            Indent with n spaces
   -e, --exit-status           Exit with non-zero if no output or false/null
@@ -84,6 +84,8 @@ func main() {
 				val := rawArgs[i+2]
 				argsMap[name] = &Value{kind: kindString, strVal: val}
 				i += 2
+			} else {
+				missingArg(rawArgs[i])
 			}
 		case "--argjson":
 			if i+2 < len(rawArgs) {
@@ -96,6 +98,8 @@ func main() {
 				}
 				argsMap[name] = v
 				i += 2
+			} else {
+				missingArg(rawArgs[i])
 			}
 		default:
 			cleanArgs = append(cleanArgs, rawArgs[i])
@@ -281,6 +285,11 @@ func main() {
 	}
 }
 
+func missingArg(option string) {
+	fmt.Fprintf(os.Stderr, "setayq: %s requires a name and a value\n", option)
+	os.Exit(2)
+}
+
 // isTTY reports whether f is connected to a terminal.
 func isTTY(f *os.File) bool {
 	fi, err := f.Stat()
@@ -292,9 +301,6 @@ func isTTY(f *os.File) bool {
 
 // parseSetayToValue reads raw setay text and converts it to an AST-based Value.
 func parseSetayToValue(source string, resolveVars bool) (*Value, error) {
-	if resolveVars {
-		setay.RegisterVariableResolver(nil) // use env vars only
-	}
 	if !utf8.ValidString(source) {
 		return nil, errors.New("the input is not valid UTF-8")
 	}
@@ -306,7 +312,7 @@ func parseSetayToValue(source string, resolveVars bool) (*Value, error) {
 		}
 		return nil, err
 	}
-	return astDictToValue(doc.Dict, []rune(source)), nil
+	return astToValue(doc.Dict, []rune(source), resolveVars)
 }
 
 // isFalsy returns true if the value is null or boolean false.
@@ -322,7 +328,7 @@ func isFalsy(v *Value) bool {
 
 // printValue formats and prints a single value to stdout.
 func printValue(v *Value, opts outputOptions) error {
-	if opts.toJSON {
+	if opts.toJSON && !(opts.rawOutput && v.kind == kindString) {
 		return printJSON(v, opts)
 	}
 	return printSetay(v, opts)
@@ -333,21 +339,6 @@ func printJSON(v *Value, opts outputOptions) error {
 	if err != nil {
 		return err
 	}
-	var out []byte
-	if opts.compact {
-		// re-compact
-		var m interface{}
-		if err := json.Unmarshal(raw, &m); err == nil {
-			out, err = json.Marshal(m)
-			if err != nil {
-				return err
-			}
-		} else {
-			out = raw
-		}
-	} else {
-		out = raw
-	}
-	fmt.Println(string(out))
-	return nil
+	_, err = fmt.Println(string(raw))
+	return err
 }
