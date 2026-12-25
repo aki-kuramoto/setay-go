@@ -155,6 +155,7 @@ func (m *marshaler) marshalDictBody(v reflect.Value, depth int) {
 
 func (m *marshaler) marshalStructFields(v reflect.Value, depth int) {
 	t := v.Type()
+	written := make(map[string]string)
 	first := true
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
@@ -169,6 +170,12 @@ func (m *marshaler) marshalStructFields(v reflect.Value, depth int) {
 		if opts.omitempty && isZeroValue(fv) {
 			continue
 		}
+
+		if other, ok := written[opts.name]; ok {
+			m.fail(fmt.Errorf("setay: fields %s and %s of %s have the same key %q", other, field.Name, t, opts.name))
+			return
+		}
+		written[opts.name] = field.Name
 
 		if !first {
 			// Previous entry already ended with ";\n"
@@ -186,12 +193,18 @@ func (m *marshaler) marshalMapFields(v reflect.Value, depth int) {
 	if !m.checkCount("dict", v.Len(), maxContainerItems) {
 		return
 	}
+	written := make(map[string]bool, v.Len())
 	for _, key := range v.MapKeys() {
 		text, err := mapKeyText(key)
 		if err != nil {
 			m.fail(err)
 			return
 		}
+		if written[text] {
+			m.fail(fmt.Errorf("setay: two keys of a %s are both written as %q", v.Type(), text))
+			return
+		}
+		written[text] = true
 		m.writeIndent(depth)
 		m.writeKey(text)
 		m.marshalFieldValue(v.MapIndex(key), depth)

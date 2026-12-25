@@ -16,6 +16,9 @@ import (
 // to by v. By default an unknown dict key (one with no matching struct field) is
 // ignored, like encoding/json. Pass DisallowUnknownFields to have every unknown
 // key reported together as an *UnknownFieldsError instead.
+//
+// A key given twice in the same dict is an error wrapping *DuplicateKeysError, as
+// is one that means the same struct field or map key as another.
 func Unmarshal(data []byte, v interface{}, opts ...UnmarshalOption) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Ptr || rv.IsNil() {
@@ -44,9 +47,16 @@ func Unmarshal(data []byte, v interface{}, opts ...UnmarshalOption) error {
 		return fmt.Errorf("setay: parse incomplete (consumed %d of %d characters)", start+length, len(runes))
 	}
 
+	if err := checkDuplicateKeys(runes, doc.Dict); err != nil {
+		return fmt.Errorf("setay: %w", err)
+	}
+
 	u := &unmarshaler{source: runes, disallowUnknownFields: o.disallowUnknownFields}
 	if err := u.unmarshalDict(doc.Dict, rv.Elem()); err != nil {
 		return err
+	}
+	if err := u.duplicatesError(); err != nil {
+		return fmt.Errorf("setay: %w", err)
 	}
 	if len(u.unknown) > 0 {
 		return &UnknownFieldsError{Keys: u.unknown}
@@ -106,6 +116,9 @@ type unmarshaler struct {
 	disallowUnknownFields bool
 	unknown               []string
 	path                  []string
+
+	// duplicates collects the keys that repeat an earlier one of the same dict.
+	duplicates []DuplicateKey
 }
 
 func (u *unmarshaler) pushPath(seg string) { u.path = append(u.path, seg) }
@@ -114,11 +127,15 @@ func (u *unmarshaler) popPath()            { u.path = u.path[:len(u.path)-1] }
 // recordUnknown notes a dict key that matched no struct field, as a dotted path
 // from the document root.
 func (u *unmarshaler) recordUnknown(key string) {
+	u.unknown = append(u.unknown, u.pathOf(key))
+}
+
+// pathOf returns the dotted path of a key in the container currently being decoded.
+func (u *unmarshaler) pathOf(key string) string {
 	if len(u.path) == 0 {
-		u.unknown = append(u.unknown, key)
-		return
+		return key
 	}
-	u.unknown = append(u.unknown, strings.Join(u.path, ".")+"."+key)
+	return strings.Join(u.path, ".") + "." + key
 }
 
 // textOf extracts the source text for a node.
@@ -162,20 +179,10 @@ func (u *unmarshaler) unmarshalDict(dict *DefSetayDict, target reflect.Value) er
 }
 
 func (u *unmarshaler) unmarshalDictToStruct(dict *DefSetayDict, target reflect.Value) error {
-	if len(dict.Entries) == 0 {
-		return nil
-	}
-
-	entries := dict.Entries[0]
 	fieldMap := buildFieldMap(target.Type())
-
-	// Process first entry
-	if err := u.setStructField(entries.First, target, fieldMap); err != nil {
-		return err
-	}
-	// Process rest
-	for _, sep := range entries.Rest {
-		if err := u.setStructField(sep.Entry, target, fieldMap); err != nil {
+	seen := make(map[int]*DefSetayDictEntry)
+	for _, entry := range dictEntries(dict) {
+		if err := u.setStructField(entry, target, fieldMap, seen); err != nil {
 			return err
 		}
 	}
@@ -187,18 +194,10 @@ func (u *unmarshaler) unmarshalDictToMap(dict *DefSetayDict, target reflect.Valu
 		target.Set(reflect.MakeMap(target.Type()))
 	}
 
-	if len(dict.Entries) == 0 {
-		return nil
-	}
-
-	entries := dict.Entries[0]
 	valType := target.Type().Elem()
-
-	if err := u.setMapEntry(entries.First, target, valType); err != nil {
-		return err
-	}
-	for _, sep := range entries.Rest {
-		if err := u.setMapEntry(sep.Entry, target, valType); err != nil {
+	seen := make(map[interface{}]*DefSetayDictEntry)
+	for _, entry := range dictEntries(dict) {
+		if err := u.setMapEntry(entry, target, valType, seen); err != nil {
 			return err
 		}
 	}
@@ -227,7 +226,9 @@ func buildFieldMap(t reflect.Type) map[string]int {
 	return m
 }
 
-func (u *unmarshaler) setStructField(entry *DefSetayDictEntry, target reflect.Value, fieldMap map[string]int) error {
+// setStructField decodes one dict entry into the field it names. seen holds the
+// entry each field of this dict was set from.
+func (u *unmarshaler) setStructField(entry *DefSetayDictEntry, target reflect.Value, fieldMap map[string]int, seen map[int]*DefSetayDictEntry) error {
 	keyText := u.extractKeyText(entry.Key)
 
 	idx, ok := fieldMap[keyText]
@@ -245,6 +246,12 @@ func (u *unmarshaler) setStructField(entry *DefSetayDictEntry, target reflect.Va
 		return nil
 	}
 
+	if first, ok := seen[idx]; ok {
+		u.recordDuplicate(entry, keyText, first, u.extractKeyText(first.Key))
+		return nil
+	}
+	seen[idx] = entry
+
 	fieldVal := target.Field(idx)
 	if entryIsFlag(entry) {
 		// A flag entry denotes true. Into a bool field it sets true; into a
@@ -259,13 +266,21 @@ func (u *unmarshaler) setStructField(entry *DefSetayDictEntry, target reflect.Va
 	return err
 }
 
-func (u *unmarshaler) setMapEntry(entry *DefSetayDictEntry, target reflect.Value, valType reflect.Type) error {
+// setMapEntry decodes one dict entry into the map. seen holds the entry each map
+// key of this dict was set from.
+func (u *unmarshaler) setMapEntry(entry *DefSetayDictEntry, target reflect.Value, valType reflect.Type, seen map[interface{}]*DefSetayDictEntry) error {
 	keyText := u.extractKeyText(entry.Key)
 
 	key := reflect.New(target.Type().Key()).Elem()
 	if err := u.setMapKey(key, keyText); err != nil {
 		return err
 	}
+
+	if first, ok := seen[key.Interface()]; ok {
+		u.recordDuplicate(entry, keyText, first, u.extractKeyText(first.Key))
+		return nil
+	}
+	seen[key.Interface()] = entry
 
 	val := reflect.New(valType).Elem()
 	if entryIsFlag(entry) {

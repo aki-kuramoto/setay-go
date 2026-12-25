@@ -88,6 +88,7 @@ characters must be escaped and in whether `${...}` interpolates.
 
 - The standard character encoding is UTF-8 without BOM, with LF line endings.
 - Dict keys must be strings (null, booleans, numbers, timestamps, lists, and dicts cannot be used as keys).
+- A key must not appear twice in the same dict. Keys are compared by their content, so `a` and `'a'` are the same key; they are case-sensitive.
 - Dict keys may omit quotes if their content follows certain rules (see below).
 - Ordinary string values must always be enclosed in single or double quotes.
 - Dict entries are separated by `;` and list elements by `,`.
@@ -538,6 +539,7 @@ setay では複数の種類の値と値型を利用可能です。
 
 - 保存する際の文字コードの標準は BOM なし UTF-8 で、改行コードは LF 単体です。
 - ディクトのキーは必ず文字列です (null, 真偽値, 数値, UTC タイムスタンプ値などの値や, リストやディクトなどの構造はキーには利用できません)。
+- 同じディクトの中に、同じキーを二度書く事はできません。キーは内容で比較するので、`a` と `'a'` は同じキーです。大文字と小文字は区別します。
 - ディクトのキーの場合で、且つ内容が一定のルールを満たす場合に限り、シングルクォートやダブルクォーツを省略した形式が許されます (詳細は後述します)。
 - 通常の文字列は、必ずシングルクォートかダブルクォーツで囲まれていなければいけません (どちらを使用するかは任意です)。
 - ディクトは1エントリーの終わりに `;` が、リストは1要素の終わりに `,` が継続するのが基本形式です。

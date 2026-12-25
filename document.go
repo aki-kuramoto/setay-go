@@ -36,7 +36,8 @@ type edit struct {
 	replacement string
 }
 
-// ParseDocument parses src into a Document, retaining the original text.
+// ParseDocument parses src into a Document, retaining the original text. A key
+// given twice in the same dict is a *DuplicateKeysError.
 func ParseDocument(src string) (*Document, error) {
 	if err := checkUTF8(src); err != nil {
 		return nil, err
@@ -45,7 +46,11 @@ func ParseDocument(src string) (*Document, error) {
 	if err != nil {
 		return nil, improveParseError(src, err)
 	}
-	return &Document{source: []rune(src), root: root}, nil
+	source := []rune(src)
+	if err := checkDuplicateKeys(source, root.Dict); err != nil {
+		return nil, err
+	}
+	return &Document{source: source, root: root}, nil
 }
 
 // String returns the document's text -- always the original source, byte for
@@ -335,7 +340,13 @@ func (n *Node) Unmarshal(v interface{}) error {
 		// true, into any other type setBool reports an error.
 		return u.setBool(rv.Elem(), true)
 	}
-	return u.unmarshalValue(n.value, rv.Elem())
+	if err := u.unmarshalValue(n.value, rv.Elem()); err != nil {
+		return err
+	}
+	if err := u.duplicatesError(); err != nil {
+		return fmt.Errorf("setay: %w", err)
+	}
+	return nil
 }
 
 func dictOf(v *DefSetayValue) (*DefSetayDict, bool) {

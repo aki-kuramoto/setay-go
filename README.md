@@ -124,6 +124,27 @@ if errors.As(err, &ufe) {
 `UnmarshalFile` accepts the same option. This only affects struct targets — a
 map target (e.g. `map[string]any`) has no notion of an unknown key.
 
+#### Duplicate keys
+
+A key given twice in the same dict is always an error, for both `Unmarshal` and
+`ParseDocument`: only one of the values could be kept. The error wraps a
+`*DuplicateKeysError`, which lists every repetition in the document with its
+dotted path and both line numbers:
+
+```go
+var dke *setay.DuplicateKeysError
+if errors.As(err, &dke) {
+    for _, k := range dke.Keys {
+        log.Printf("%s: lines %d and %d", k.Path, k.FirstLine, k.Line)
+    }
+}
+```
+
+`Unmarshal` also refuses two spellings that mean the same struct field (`Port`
+and `port`) or the same map key (`'1'` and `'1.0'` for a `map[float64]T`), and
+`Marshal` refuses a value that would be written with a duplicate key. `setayq`
+reports duplicate keys in its input in the same way.
+
 ### File I/O
 
 ```go
@@ -531,6 +552,21 @@ if errors.As(err, &ufe) {
 ```
 
 `UnmarshalFile` も同じオプションを受け取ります。これが効くのは struct ターゲットのみです -- map ターゲット (`map[string]any` など) には「未知のキー」という概念がありません。
+
+#### 重複したキー
+
+同じ dict に同じキーが 2 度あると、`Unmarshal` でも `ParseDocument` でも、常にエラーになります。片方の値しか残せないためです。エラーは `*DuplicateKeysError` を包んでいて、文書全体の重複が、ドット区切りパスと 2 つの行番号と共に全て入っています:
+
+```go
+var dke *setay.DuplicateKeysError
+if errors.As(err, &dke) {
+    for _, k := range dke.Keys {
+        log.Printf("%s: %d 行目と %d 行目", k.Path, k.FirstLine, k.Line)
+    }
+}
+```
+
+`Unmarshal` は、書き方が違っても同じ struct フィールドを指すキー（`Port` と `port`）や、同じ map のキーになるもの（`map[float64]T` の `'1'` と `'1.0'`）もエラーにします。`Marshal` は、キーが重複する文書になる値をエラーにします。`setayq` も、入力に重複したキーがあると同じようにエラーにします。
 
 ### ファイル入出力
 
