@@ -24,14 +24,20 @@ type toTimer interface {
 var toTimerType = reflect.TypeOf((*toTimer)(nil)).Elem()
 
 // Marshal returns the setay encoding of v.
-// v must be a struct, map[string]T, or a pointer to one of those.
-func Marshal(v interface{}) ([]byte, error) {
-	return MarshalIndent(v, "\t")
+// v must be a struct, a Dict, a map[string]T, or a pointer to one of those.
+//
+// The keys of dicts and the elements of sets are sorted unless an option says
+// otherwise; see SortedOrder, InsertionOrder, and Unordered.
+func Marshal(v interface{}, opts ...MarshalOption) ([]byte, error) {
+	return MarshalIndent(v, "\t", opts...)
 }
 
 // MarshalIndent returns the setay encoding of v with the specified indent string.
-func MarshalIndent(v interface{}, indent string) ([]byte, error) {
+func MarshalIndent(v interface{}, indent string, opts ...MarshalOption) ([]byte, error) {
 	m := &marshaler{indent: indent}
+	for _, opt := range opts {
+		opt(m)
+	}
 	rv := reflect.ValueOf(v)
 	if rv.Kind() == reflect.Ptr {
 		var ok bool
@@ -65,8 +71,8 @@ func MarshalIndent(v interface{}, indent string) ([]byte, error) {
 // MarshalFile marshals v and writes it to a file. A new file is created with
 // permissions 0644 (before umask); an existing file keeps its own. See
 // MarshalFilePerm for how the file is replaced.
-func MarshalFile(filename string, v interface{}) error {
-	return MarshalFilePerm(filename, v, 0644)
+func MarshalFile(filename string, v interface{}, opts ...MarshalOption) error {
+	return MarshalFilePerm(filename, v, 0644, opts...)
 }
 
 // MarshalFilePerm is MarshalFile with the permissions a new file is created
@@ -77,8 +83,8 @@ func MarshalFile(filename string, v interface{}) error {
 // symbolic link is followed. What cannot be replaced that way -- something other
 // than a regular file, a link to nothing, or a directory that refuses new files
 // -- is written in place instead.
-func MarshalFilePerm(filename string, v interface{}, perm os.FileMode) error {
-	data, err := Marshal(v)
+func MarshalFilePerm(filename string, v interface{}, perm os.FileMode, opts ...MarshalOption) error {
+	data, err := Marshal(v, opts...)
 	if err != nil {
 		return err
 	}
@@ -88,6 +94,7 @@ func MarshalFilePerm(filename string, v interface{}, perm os.FileMode) error {
 type marshaler struct {
 	out    strings.Builder
 	indent string
+	order  keyOrder
 	err    error // the first value found that setay cannot represent
 
 	level    int // how many dicts, lists and sets are open
@@ -145,11 +152,31 @@ func (m *marshaler) marshalTopLevel(v reflect.Value) {
 }
 
 func (m *marshaler) marshalDictBody(v reflect.Value, depth int) {
+	if v.Type() == dictType {
+		d := v.Interface().(Dict)
+		m.marshalDictEntries(&d, depth)
+		return
+	}
 	switch v.Kind() {
 	case reflect.Struct:
 		m.marshalStructFields(v, depth)
 	case reflect.Map:
 		m.marshalMapFields(v, depth)
+	}
+}
+
+func (m *marshaler) marshalDictEntries(d *Dict, depth int) {
+	if !m.checkCount("dict", d.Len(), maxContainerItems) {
+		return
+	}
+	for _, key := range m.dictKeys(d) {
+		// By way of a pointer, so that nil is an interface holding nothing rather
+		// than an invalid reflect.Value.
+		value := d.values[key]
+		m.writeIndent(depth)
+		m.writeKey(key)
+		m.marshalFieldValue(reflect.ValueOf(&value).Elem(), depth)
+		m.out.WriteString(";\n")
 	}
 }
 
@@ -194,7 +221,7 @@ func (m *marshaler) marshalMapFields(v reflect.Value, depth int) {
 		return
 	}
 	written := make(map[string]bool, v.Len())
-	for _, key := range v.MapKeys() {
+	for _, key := range m.mapKeys(v) {
 		text, err := mapKeyText(key)
 		if err != nil {
 			m.fail(err)
@@ -483,7 +510,7 @@ func (m *marshaler) marshalSetBlockWithoutEquals(v reflect.Value, depth int) {
 		return
 	}
 	m.out.WriteString("{\n")
-	for _, key := range v.MapKeys() {
+	for _, key := range m.mapKeys(v) {
 		if !m.checkSetKey(key) {
 			return
 		}

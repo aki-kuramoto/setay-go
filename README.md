@@ -160,6 +160,38 @@ setay.UnmarshalFile("config.setay", &loaded)
 place, so a failure partway leaves the old content. An existing file keeps its
 permissions; `MarshalFilePerm(filename, v, 0600)` chooses those of a new one.
 
+### Dicts and key order
+
+`setay.Dict` is a dict with values of any type. It remembers the order in which
+its keys were set, or in which they stood in the document it was read from:
+
+```go
+d := &setay.Dict{}
+d.Set("name", "my-app")
+d.Set("debug", true)
+name, ok := d.Get("name")
+```
+
+Wherever `Unmarshal` decodes a dict into `any`, it yields a `*setay.Dict`.
+`ToMap()` turns one, with everything inside it, into plain `map[string]any`s.
+Structs and map types such as `map[string]int` still decode as what they are.
+
+An option for `Marshal`, `MarshalIndent`, `MarshalFile`, and `MarshalFilePerm`
+chooses the order in which keys are written:
+
+| Option | `Dict` | Go map, set |
+|--------|--------|-------------|
+| `SortedOrder()` (default) | sorted | sorted |
+| `InsertionOrder()` | in insertion order | sorted (Go maps remember no order) |
+| `Unordered()` | any order, may differ each time | any order, may differ each time |
+
+```go
+setay.Marshal(d)                         // debug, name
+setay.Marshal(d, setay.InsertionOrder()) // name, debug
+```
+
+Struct fields are always written in the order of their declaration.
+
 ### How Go types map
 
 - **Numbers must fit.** A number the target type cannot hold is an error. Into
@@ -580,6 +612,34 @@ setay.UnmarshalFile("config.setay", &loaded)
 ```
 
 `MarshalFile` は、同じフォルダーの一時ファイルに書いてから置き換えます。途中で失敗しても元の内容が残ります。既存のファイルの権限は変わりません。新しいファイルの権限は `MarshalFilePerm(filename, v, 0600)` で指定できます。
+
+### Dict とキーの順番
+
+`setay.Dict` は、どんな型の値も入る dict です。キーを入れた順番、または読み込んだ文書に書かれていた順番を覚えています:
+
+```go
+d := &setay.Dict{}
+d.Set("name", "my-app")
+d.Set("debug", true)
+name, ok := d.Get("name")
+```
+
+`Unmarshal` が dict を `any` に読むときは、必ず `*setay.Dict` になります。`ToMap()` は、中に含まれるものも全て、普通の `map[string]any` に変えます。構造体や `map[string]int` のような map の型には、今までどおりその型で読み込みます。
+
+キーを書き出す順番は、`Marshal`、`MarshalIndent`、`MarshalFile`、`MarshalFilePerm` のオプションで選べます:
+
+| オプション | `Dict` | Go の map、セット |
+|--------|--------|-------------|
+| `SortedOrder()`（既定） | 並べ替えた順 | 並べ替えた順 |
+| `InsertionOrder()` | 挿入順 | 並べ替えた順（Go の map は順番を覚えていません） |
+| `Unordered()` | 順不同（毎回変わることがあります） | 順不同（毎回変わることがあります） |
+
+```go
+setay.Marshal(d)                         // debug, name
+setay.Marshal(d, setay.InsertionOrder()) // name, debug
+```
+
+構造体のフィールドは、いつも宣言した順に書かれます。
 
 ### Go の型との対応
 

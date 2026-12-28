@@ -161,21 +161,51 @@ func (u *unmarshaler) unmarshalDict(dict *DefSetayDict, target reflect.Value) er
 	if target.Kind() == reflect.Map {
 		return u.unmarshalDictToMap(dict, target)
 	}
+	if target.Type() == dictType {
+		return u.unmarshalDictToDict(dict, target.Addr().Interface().(*Dict))
+	}
 	if target.Kind() == reflect.Struct {
 		return u.unmarshalDictToStruct(dict, target)
 	}
-	// Also support map[string]interface{} via interface{}
 	if target.Kind() == reflect.Interface {
-		m := make(map[string]interface{})
-		mapVal := reflect.ValueOf(m)
-		if err := u.unmarshalDictToMap(dict, mapVal); err != nil {
+		d := new(Dict)
+		if !reflect.TypeOf(d).AssignableTo(target.Type()) {
+			return fmt.Errorf("setay: cannot unmarshal dict into %s", target.Type())
+		}
+		if err := u.unmarshalDictToDict(dict, d); err != nil {
 			return err
 		}
-		target.Set(mapVal)
+		target.Set(reflect.ValueOf(d))
 		return nil
 	}
 
 	return fmt.Errorf("setay: cannot unmarshal dict into %s", target.Type())
+}
+
+// unmarshalDictToDict sets the entries in d. Like a map, d keeps its other keys.
+func (u *unmarshaler) unmarshalDictToDict(dict *DefSetayDict, d *Dict) error {
+	seen := make(map[string]*DefSetayDictEntry)
+	for _, entry := range dictEntries(dict) {
+		key := u.extractKeyText(entry.Key)
+		if first, ok := seen[key]; ok {
+			u.recordDuplicate(entry, key, first, key)
+			continue
+		}
+		seen[key] = entry
+
+		var value interface{} = true // a flag entry
+		if !entryIsFlag(entry) {
+			value = nil
+			u.pushPath(key)
+			err := u.unmarshalValue(entryValue(entry), reflect.ValueOf(&value).Elem())
+			u.popPath()
+			if err != nil {
+				return err
+			}
+		}
+		d.Set(key, value)
+	}
+	return nil
 }
 
 func (u *unmarshaler) unmarshalDictToStruct(dict *DefSetayDict, target reflect.Value) error {

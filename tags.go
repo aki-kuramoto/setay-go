@@ -69,6 +69,10 @@ func isZeroValue(v reflect.Value) bool {
 	case reflect.Interface, reflect.Ptr:
 		return v.IsNil()
 	case reflect.Struct:
+		if v.Type() == dictType {
+			d := v.Interface().(Dict)
+			return d.Len() == 0
+		}
 		// For time.Time, check IsZero()
 		if v.Type().String() == "time.Time" {
 			return v.MethodByName("IsZero").Call(nil)[0].Bool()
